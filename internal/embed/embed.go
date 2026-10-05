@@ -37,10 +37,15 @@ type Config struct {
 	EnrichText bool
 }
 
-// SearchResult is an ICD entry paired with its cosine similarity score.
+// SearchResult is an ICD entry paired with its semantic retrieval scores.
 type SearchResult struct {
 	icd.ICDEntry
-	Score float64 `json:"score"`
+	Score         float64 `json:"score"`
+	SemanticScore float64 `json:"semantic_score,omitempty"`
+	KeywordScore  float64 `json:"keyword_score,omitempty"`
+	ContextScore  float64 `json:"context_score,omitempty"`
+	RankingScore  float64 `json:"ranking_score,omitempty"`
+	MatchType     string  `json:"match_type,omitempty"`
 }
 
 // Index holds precomputed embedding vectors for a set of ICD entries and supports

@@ -52,12 +52,12 @@ type SemanticSearchResponse struct {
 
 // SemanticSearchRequest is the JSON body for the semantic search endpoint.
 type SemanticSearchRequest struct {
-	Query    string `json:"q"   binding:"required"`
-	Version  string `json:"version"`
-	Limit    int    `json:"limit"`
+	Query   string `json:"q"   binding:"required"`
+	Version string `json:"version"`
+	Limit   int    `json:"limit"`
 	// Mode controls which engine is used: "" or "auto" = prefer embedding, fall back to heuristic;
 	// "heuristic" = always keyword search; "embedding" = fail if embedding index not ready.
-	Mode     string `json:"mode"`
+	Mode string `json:"mode"`
 	// CIPIType restricts CIPI results: "" or "all" = both; "diagnosi"; "procedura"
 	CIPIType string `json:"cipi_type"`
 }
@@ -209,18 +209,18 @@ func (h *Handler) SemanticSearch(c *gin.Context) {
 	if version != "icd10" && version != "cipi" && embedICD9 != nil {
 		embedRes := embedICD9.MultiQuerySearch(queryVecs, limit*2)
 		kwRes := heuristicToEmbedResults(h.store.SearchICD9(q), limit*2)
-		icd9Res = rrfMerge(embedRes, kwRes, limit)
+		icd9Res = hybridMerge(q, embedRes, kwRes, limit)
 	}
 	if version != "icd9" && version != "cipi" && embedICD10 != nil {
 		embedRes := embedICD10.MultiQuerySearch(queryVecs, limit*2)
 		kwRes := heuristicToEmbedResults(h.store.SearchICD10(q), limit*2)
-		icd10Res = rrfMerge(embedRes, kwRes, limit)
+		icd10Res = hybridMerge(q, embedRes, kwRes, limit)
 	}
 	if (version == "cipi" || version == "all" || version == "both") && embedCIPI != nil {
 		embedRaw := embedCIPI.MultiQuerySearch(queryVecs, limit*2)
 		embedRaw = filterByCIPIType(embedRaw, cipiType)
 		kwRaw := heuristicCIPIToEmbedResults(h.store.SearchCIPI(q, cipiType), limit*2)
-		cipiRes = rrfMerge(embedRaw, kwRaw, limit)
+		cipiRes = hybridMerge(q, embedRaw, kwRaw, limit)
 	}
 
 	icd9Res = emptyIfNil(icd9Res)
@@ -258,7 +258,13 @@ func heuristicToEmbedResults(results []icd.SearchResult, limit int) []embed.Sear
 		if maxScore > 0 {
 			score = r.Score / maxScore
 		}
-		out[i] = embed.SearchResult{ICDEntry: r.ICDEntry, Score: score}
+		out[i] = embed.SearchResult{
+			ICDEntry:     r.ICDEntry,
+			Score:        score,
+			KeywordScore: score,
+			RankingScore: score,
+			MatchType:    "keyword",
+		}
 	}
 	return out
 }
@@ -288,7 +294,10 @@ func heuristicCIPIToEmbedResults(results []icd.CIPISearchResult, limit int) []em
 				Category:    r.Type,
 				Mappings:    []string{},
 			},
-			Score: score,
+			Score:        score,
+			KeywordScore: score,
+			RankingScore: score,
+			MatchType:    "keyword",
 		}
 	}
 	return out
@@ -318,24 +327,39 @@ func emptyIfNil(s []embed.SearchResult) []embed.SearchResult {
 	return s
 }
 
-// rrfMerge combines two ranked result lists using Reciprocal Rank Fusion (RRF).
-// The RRF constant k=60 comes from Cormack et al. 2009 and is the standard value.
-// Results from both lists are merged; entries that appear in both lists receive
-// a higher combined score than entries that appear in only one.
-func rrfMerge(embedResults, kwResults []embed.SearchResult, limit int) []embed.SearchResult {
+// hybridMerge combines semantic and keyword rankings using weighted Reciprocal
+// Rank Fusion. Exact terminology gets a small priority because code searches
+// often include clinically decisive terms that embeddings can underweight.
+func hybridMerge(query string, embedResults, kwResults []embed.SearchResult, limit int) []embed.SearchResult {
 	const k = 60.0
+	const semanticWeight = 1.0
+	const keywordWeight = 1.15
+	const maxContextBoost = 0.001
 	scores := make(map[string]float64)
 	byCode := make(map[string]embed.SearchResult)
 
 	for rank, r := range embedResults {
-		scores[r.Code] += 1.0 / (k + float64(rank+1))
+		r.SemanticScore = r.Score
+		r.MatchType = "semantic"
+		scores[r.Code] += semanticWeight / (k + float64(rank+1))
 		byCode[r.Code] = r
 	}
 	for rank, r := range kwResults {
-		scores[r.Code] += 1.0 / (k + float64(rank+1))
-		if _, exists := byCode[r.Code]; !exists {
+		r.KeywordScore = r.Score
+		if existing, exists := byCode[r.Code]; exists {
+			existing.KeywordScore = r.Score
+			existing.MatchType = "hybrid"
+			byCode[r.Code] = existing
+		} else {
+			r.MatchType = "keyword"
 			byCode[r.Code] = r
 		}
+		scores[r.Code] += keywordWeight / (k + float64(rank+1))
+	}
+	for code, result := range byCode {
+		result.ContextScore = contextScore(query, result.Category) * maxContextBoost
+		scores[code] += result.ContextScore
+		byCode[code] = result
 	}
 
 	type cs struct {
@@ -354,8 +378,60 @@ func rrfMerge(embedResults, kwResults []embed.SearchResult, limit int) []embed.S
 	out := make([]embed.SearchResult, limit)
 	for i, c := range merged[:limit] {
 		r := byCode[c.code]
-		r.Score = c.score
+		r.Score = c.score // Backward-compatible alias for ranking_score.
+		r.RankingScore = c.score
 		out[i] = r
 	}
 	return out
+}
+
+// contextScore rewards candidates whose human-readable category shares the
+// query vocabulary. ICD-10 categories represented only by a code receive no
+// boost, keeping the adjustment conservative when hierarchy text is unavailable.
+func contextScore(query, category string) float64 {
+	if category == "" {
+		return 0
+	}
+	queryTokens := tokenSet(query)
+	categoryTokens := tokenSet(category)
+	if len(queryTokens) == 0 || len(categoryTokens) == 0 {
+		return 0
+	}
+	var matches int
+	for token := range categoryTokens {
+		for queryToken := range queryTokens {
+			if relatedTokens(queryToken, token) {
+				matches++
+				break
+			}
+		}
+	}
+	return float64(matches) / float64(len(categoryTokens))
+}
+
+func relatedTokens(left, right string) bool {
+	if left == right {
+		return true
+	}
+	if len(left) < 5 || len(right) < 5 {
+		return false
+	}
+	shorter, longer := left, right
+	if len(right) < len(left) {
+		shorter, longer = right, left
+	}
+	return strings.HasPrefix(longer, shorter[:len(shorter)-1])
+}
+
+func tokenSet(text string) map[string]struct{} {
+	tokens := strings.FieldsFunc(strings.ToLower(text), func(r rune) bool {
+		return r == ' ' || r == ',' || r == ';' || r == '.' || r == '-' || r == '/'
+	})
+	set := make(map[string]struct{}, len(tokens))
+	for _, token := range tokens {
+		if len(token) >= 3 {
+			set[token] = struct{}{}
+		}
+	}
+	return set
 }
